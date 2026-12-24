@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import time
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -24,6 +26,21 @@ class _Step:
     number: int
     indices: list[int]
     plan: planner.Plan
+
+
+@contextmanager
+def _idle_threads_sleep():
+    """Workers started in here let idle OpenMP threads sleep. By default they spin, and with one thread pool per
+    worker they starve the threads that feed the devices. OpenMP reads this when PyTorch loads, so it must be
+    inherited. A policy the user has set is kept."""
+    if "OMP_WAIT_POLICY" in os.environ:
+        yield
+        return
+    os.environ["OMP_WAIT_POLICY"] = "passive"
+    try:
+        yield
+    finally:
+        del os.environ["OMP_WAIT_POLICY"]
 
 
 def _median(v):
@@ -85,7 +102,8 @@ class Trainer:
         for d in devices:
             ours, theirs = ctx.Pipe()
             p = ctx.Process(target=worker_main, args=(d, theirs, job, params, grads, inboxes), daemon=True)
-            p.start()
+            with _idle_threads_sleep():
+                p.start()
             theirs.close()
             self.workers[d.key], self._procs[d.key] = ours, p
         try:

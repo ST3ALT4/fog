@@ -91,6 +91,22 @@ def test_real_accelerators_match_plain_pytorch():
             assert_same(t.state_dict(), reference(30, 48), 1e-4)
 
 
+def loss_if_waiting(policy, out, y):
+    assert os.environ.get("OMP_WAIT_POLICY") == policy
+    return nn.functional.cross_entropy(out, y)
+
+
+@pytest.mark.parametrize("ours,workers", [(None, "passive"), ("active", "active")], ids=["default", "set by the user"])
+def test_idle_worker_threads_sleep(monkeypatch, ours, workers):
+    monkeypatch.delenv("OMP_WAIT_POLICY", raising=False)
+    if ours:
+        monkeypatch.setenv("OMP_WAIT_POLICY", ours)
+    with Trainer(net(), SGD, partial(loss_if_waiting, workers), data(), 16, devices=cpus(1),
+                 plan=Plan("cpu#0", {"cpu#0": 16}, 0)) as t:
+        assert os.environ.get("OMP_WAIT_POLICY") == ours
+        t.fit(2)
+
+
 def test_broken_device_is_dropped():
     with Trainer(net(), SGD, nn.functional.cross_entropy, data(), 16,
                  devices=cpus(1) + [Device("cuda:99", max_batch=4)], log=lambda *_: None) as t:
