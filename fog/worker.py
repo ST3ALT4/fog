@@ -25,8 +25,8 @@ def serve(device, conn, job, params, grads, inboxes):
 
     dev, kind = device.id, device.kind
     if kind == "vulkan":
-        import torchvulkan
-        sync = lambda: torchvulkan.synchronize(dev)
+        import fogtorch
+        sync = lambda: fogtorch.synchronize(dev)
     elif kind in ("cuda", "xpu", "mps"):
         sync = getattr(torch, kind).synchronize
     else:
@@ -50,7 +50,7 @@ def serve(device, conn, job, params, grads, inboxes):
     owner = {i: b for b, g in enumerate(groups) for i in g}
     side = torch.cuda.Stream(dev) if kind == "cuda" else None
     on_side = (lambda: torch.cuda.stream(side)) if side else contextlib.nullcontext
-    # torchvulkan does not say it is safe to use from two threads at once, so
+    # fogtorch does not say it is safe to use from two threads at once, so
     # other accelerators never touch the device outside the main thread. They
     # send all buckets after backward, and receive them in apply. Copying on
     # the backward thread instead was measured: it was slower, not faster.

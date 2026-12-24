@@ -6,11 +6,14 @@ requires-python = ">=3.14,<3.15"
 dependencies = [
     "numpy",
     "torch==2.16.0",
-    "torchvulkan==0.3.3",
+    "fogtorch",
 ]
 
 [tool.uv]
 package = false
+# fogtorch is built in fog's own environment, against the torch fog runs: an isolated build would download a
+# second torch. Its metadata is given below, so that locking doesn't have to build it.
+no-build-isolation-package = ["fogtorch"]
 
 [[tool.uv.index]]
 name = "pytorch-cu134"
@@ -19,11 +22,19 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu134" }
-# To use our fork instead of the published wheel:
-# torchvulkan = { git = "ssh://git@github.com/ST3ALT4/torchvulkan.git" }
+# fogtorch is built from a checkout next to this one, until it has a published home
+fogtorch = { path = "../fogtorch", editable = true }
+
+[[tool.uv.dependency-metadata]]
+name = "fogtorch"
+requires-dist = ["torch>=2.16.0,<2.17"]
+
+[tool.uv.config-settings-package]
+# a C++ build with one job per thread has run this laptop out of memory
+fogtorch = { "build.tool-args" = "-j3" }
 
 [dependency-groups]
-dev = ["pytest"]
+dev = ["pytest", "scikit-build-core", "setuptools-scm"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

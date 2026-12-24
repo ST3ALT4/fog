@@ -1,6 +1,6 @@
 """Find the devices in this machine and choose which ones fog may use.
 
-torchvulkan breaks CUDA's backward pass when both are used in one process, so
+fogtorch breaks CUDA's backward pass when both are used in one process, so
 it is only ever imported in child processes: here for discovery, and in the
 Vulkan workers.
 """
@@ -48,7 +48,7 @@ if sys.argv[1] == "native":
     if torch.backends.mps.is_available():
         out.append(("mps:0", "Apple GPU", torch.mps.recommended_max_memory(), 0))
 else:
-    import torchvulkan as tv
+    import fogtorch as tv
     for i in range(tv.device_count()):
         p = tv.get_device_properties(i)
         out.append((f"vulkan:{i}", p.name, p.total_memory, p.vendor_id))

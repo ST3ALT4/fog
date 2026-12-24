@@ -14,8 +14,8 @@ import torch.nn.functional as F
 if __name__ == "__main__":
     dev = (sys.argv[1:] or ["vulkan:1"])[0]
     freq_file = (sys.argv[2:] or ["/sys/class/drm/card1/gt_act_freq_mhz"])[0]
-    import torchvulkan
-    sync = lambda: torchvulkan.synchronize(dev)
+    import fogtorch
+    sync = lambda: fogtorch.synchronize(dev)
     amp = lambda: torch.autocast("vulkan", dtype=torch.float16)
 
     clocks, stop = [], threading.Event()

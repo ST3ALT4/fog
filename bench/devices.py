@@ -1,6 +1,6 @@
 """Training throughput of each device alone and running together.
 
-Each device gets its own process: loading torchvulkan breaks CUDA's backward
+Each device gets its own process: loading fogtorch breaks CUDA's backward
 pass in the same process, so only Vulkan workers may import it.
 Data is synthetic and already on the device, so data loading is not measured.
 
@@ -69,7 +69,7 @@ def worker(dev, conn):
     kind = dev.split(':')[0]
     label = dev
     if kind == 'vulkan':
-        import torchvulkan as tv
+        import fogtorch as tv
         sync = lambda: tv.synchronize(dev)
         label += ' ' + tv.get_device_name(int(dev.split(':')[1]))
     elif kind == 'cuda':
@@ -104,7 +104,7 @@ def worker(dev, conn):
             g = torch.cat([p.grad.float().cpu().flatten() for p in st['model'].parameters()])
             st['opt'].zero_grad()
             return g.numpy()
-        if cmd == 'warm':  # run until step time settles (torchvulkan tunes kernels at first use)
+        if cmd == 'warm':  # run until step time settles (fogtorch tunes kernels at first use)
             x, y = (t.to(dev) for t in st['batch'](a[0]))
             t0, hist = time.perf_counter(), []
             while time.perf_counter() - t0 < 20:

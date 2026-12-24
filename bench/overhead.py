@@ -27,8 +27,8 @@ if __name__ == "__main__":
     sizes = [int(s) for s in sys.argv[2:]] or [1, 2, 4, 8]
     kind = dev.split(":")[0]
     if kind == "vulkan":
-        import torchvulkan
-        sync = lambda: torchvulkan.synchronize(dev)
+        import fogtorch
+        sync = lambda: fogtorch.synchronize(dev)
     else:
         sync = torch.cuda.synchronize if kind == "cuda" else (lambda: None)
 

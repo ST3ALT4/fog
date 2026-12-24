@@ -13,12 +13,19 @@ PyTorch, and you bring your own.
 
 ## Setup
 
-Needs Python 3.14 and [uv](https://docs.astral.sh/uv/). From the project folder:
+Needs Python 3.14 and [uv](https://docs.astral.sh/uv/). Vulkan devices go through fogtorch, which is built from
+a checkout next to this folder (`../fogtorch`). Building it takes a C++20 compiler, the Vulkan SDK and
+[Slang](https://github.com/shader-slang/slang/releases) 2026.10.2 or newer (`slangc` on `PATH`, or `SLANG_DIR` set to
+its `bin` folder), and about ten minutes the first time. From the project folder:
 
 ```sh
+uv venv && uv pip install scikit-build-core setuptools-scm   # fogtorch's build tools, needed before the first sync
 uv sync
 uv run python -m fog      # list the devices fog can see
 ```
+
+fogtorch builds inside fog's environment, against the same PyTorch, so no second copy of PyTorch is downloaded.
+After changing fogtorch's C++ or shaders, run `uv sync --reinstall-package fogtorch` to rebuild it.
 
 On a laptop with two GPUs this prints:
 
@@ -81,7 +88,7 @@ use; it still leaves out any that do not help.
 | NVIDIA GPUs | `cuda` |
 | Intel GPUs | `xpu`, or `vulkan` |
 | Apple GPUs | `mps` |
-| Other GPUs with a Vulkan driver | `vulkan`, through torchvulkan |
+| Other GPUs with a Vulkan driver | `vulkan`, through fogtorch (a fork of torchvulkan) |
 | CPU | `cpu` |
 
 fog has been run on the laptop above, with `cuda`, `vulkan` and `cpu`. The `xpu`

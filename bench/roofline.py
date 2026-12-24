@@ -17,8 +17,8 @@ if __name__ == "__main__":
     B, T, D, H, L, V = int(B), 256, 384, 6, 6, 256
     kind = dev.split(":")[0]
     if kind == "vulkan":
-        import torchvulkan
-        sync = lambda: torchvulkan.synchronize(dev)
+        import fogtorch
+        sync = lambda: fogtorch.synchronize(dev)
     elif kind == "cuda":
         sync = torch.cuda.synchronize
     else:

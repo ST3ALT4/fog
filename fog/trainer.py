@@ -14,7 +14,7 @@ from .devices import Device, select
 from .worker import main as worker_main
 
 
-STARTUP_TIMEOUT = 900  # torchvulkan can spend minutes tuning kernels at first use
+STARTUP_TIMEOUT = 900  # fogtorch can spend minutes tuning kernels at first use
 
 
 class WorkerError(RuntimeError):
