@@ -1,0 +1,25 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+// Independent multiply-add chains, so the GPU's arithmetic units are the only limit.
+#ifdef HALF
+#define T f16vec4
+#define S float16_t
+#else
+#define T vec4
+#define S float
+#endif
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Out { float d[]; };
+layout(push_constant) uniform P { float a; float b; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    S sa = S(a), sb = S(b);
+    T x0 = T(S(i)), x1 = x0 + S(1), x2 = x0 + S(2), x3 = x0 + S(3);
+    T x4 = x0 + S(4), x5 = x0 + S(5), x6 = x0 + S(6), x7 = x0 + S(7);
+    for (int k = 0; k < 512; k++) {
+        x0 = x0 * sa + sb; x1 = x1 * sa + sb; x2 = x2 * sa + sb; x3 = x3 * sa + sb;
+        x4 = x4 * sa + sb; x5 = x5 * sa + sb; x6 = x6 * sa + sb; x7 = x7 * sa + sb;
+    }
+    T s = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+    d[i] = float(s.x + s.y + s.z + s.w);
+}

@@ -1,0 +1,30 @@
+[project]
+name = "fog"
+version = "0.1.0"
+description = "Train one PyTorch model across every useful device in a machine"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "numpy",
+    "torch==2.16.0",
+    "torchvulkan==0.3.3",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu134" }
+# To use our fork instead of the published wheel:
+# torchvulkan = { git = "ssh://git@github.com/ST3ALT4/torchvulkan.git" }
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
