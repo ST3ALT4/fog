@@ -7,6 +7,7 @@ Most machines have more than one device that can do the math, but training
 normally uses only the fastest. fog measures each device, gives each one a share
 of every batch that matches its speed, and combines the gradients into a single
 update. If an extra device would not make training faster, fog leaves it out.
+It also finds the fastest way to run your model on each device.
 
 fog only handles the hardware. The model, optimizer, loss and dataset are plain
 PyTorch, and you bring your own.
@@ -68,8 +69,29 @@ if __name__ == "__main__":  # required: fog starts one process per device
 - The loss must be an average over the batch.
 - Everything passed in must be picklable, so no lambdas.
 - `amp=True` turns on float16 mixed precision, except on the CPU.
+- `tune_precision=True` lets fog also try bfloat16 and TF32, which change results slightly.
+- `tune=False` starts faster, but trains slower.
 
 The other options are described in the `Trainer` docstring in `fog/trainer.py`.
+
+### Long runs
+
+fog does not save anything by itself. `checkpoint()` returns the whole state of a
+run (weights, optimizer, loss scale, position in the data), and `restore()`
+continues from it, also on other devices:
+
+```python
+    with fog.Trainer(...) as t:
+        if os.path.exists("run.pt"):
+            t.restore(torch.load("run.pt"))
+        while training:
+            t.fit(steps=1000)
+            torch.save(t.checkpoint(), "run.pt")
+```
+
+Ctrl+C takes effect after the current step, so you can catch `KeyboardInterrupt`
+and save before leaving the `with` block. Random numbers drawn inside the model,
+as in dropout, are not part of the checkpoint.
 
 ## Choosing devices
 
@@ -96,18 +118,23 @@ and `mps` paths have not been tried on real hardware.
 
 ## How it works
 
-1. **Measure.** Each device runs real training steps at several batch sizes, to
+1. **Tune.** On each device, fog races PyTorch's own options against each other on
+   your model: `torch.compile`, the channels-last memory layout and fused
+   optimizers. It keeps what is faster there. An option that fails is skipped.
+2. **Measure.** Each device runs real training steps at several batch sizes, to
    find its speed, memory limit and gradient copying cost.
-2. **Plan.** fog picks the devices and the split with the shortest predicted
+3. **Plan.** fog picks the devices and the split with the shortest predicted
    step, then measures the chosen devices again running side by side, since they
    share power, heat and memory bandwidth.
-3. **Check.** The first training steps race the split against the main device
+4. **Check.** The first training steps race the split against the main device
    alone. If the split does not win, fog drops back to one device.
-4. **Train.** Every device computes gradients for its share. Helpers send theirs
+5. **Train.** Every device computes gradients for its share. Helpers send theirs
    to the main device through shared memory, on CUDA and CPU while backward is
    still running. The main device applies one update.
-5. **Adapt.** The split is adjusted as device speeds change. A helper that
-   crashes or hangs is dropped and its step is redone without it.
+6. **Adapt.** The split is adjusted as device speeds change. A helper that
+   crashes, hangs or becomes too slow is dropped, and training goes on without it.
+   Devices that are left out but still work are measured again now and then,
+   next to the training, and used again if they would help.
 
 ## When it helps
 
@@ -117,8 +144,17 @@ the cost of copying gradients. Expect the most from devices of similar speed,
 larger batches, or a batch that does not fit on one device.
 
 fog can also decide that one device is best. On the laptop above, the example
-GPT at batch 64 measured about 443 samples/s on the RTX 3050 and 36 on the Intel
+GPT at batch 64 measured about 514 samples/s on the RTX 3050 and 57 on the Intel
 GPU, and fog trained on the RTX 3050 alone.
+
+Tuning helps with a single device, too. On the RTX 3050, with `bench/tuning.py`:
+
+| Model, batch 64 | Untuned | Tuned | |
+| --- | --- | --- | --- |
+| Example GPT | 418 samples/s | 496 samples/s | 1.19x |
+| ResNet-18, 128x128 images | 1269 samples/s | 1717 samples/s | 1.35x |
+
+It adds about 25 to 40 seconds to the start of a run with these models.
 
 ## Limits
 
@@ -127,12 +163,14 @@ GPU, and fog trained on the RTX 3050 alone.
   model.
 - Layers that depend on the rest of the batch, such as BatchNorm, see only their
   own device's share.
+- A device that crashed or hung is not used again until the next run.
 - If the main device fails, training stops, because it holds the optimizer state.
+  Continue from your last checkpoint.
 
 ## Development
 
 ```sh
-uv run pytest             # about two minutes
+uv run pytest             # a few minutes
 ```
 
 `bench/` holds the measurements behind the design. Each script starts with how

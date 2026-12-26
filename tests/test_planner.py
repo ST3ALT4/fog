@@ -98,3 +98,24 @@ def test_overlap_makes_a_split_worth_it():
     d = {"a": P(1000, .015), "b": P(500, .015)}
     assert len(plan(d, 48).split) == 1
     assert len(plan(d, 48, tail=.1).split) == 2
+
+
+def test_no_device_gets_less_than_its_smallest_batch():
+    a, b = P(1000), P(30)
+    assert plan({"a": a, "b": b}, 64, min_gain=0).split == {"a": 63, "b": 1}
+    b.min_batch = 2
+    assert plan({"a": a, "b": b}, 64, min_gain=0).split["a"] in (62, 64)
+
+
+def test_a_device_that_cannot_overlap_pays_for_the_whole_copy():
+    d = {"a": P(1000, .015), "b": P(500, .015)}
+    d["b"].overlap = False
+    assert len(plan(d, 48, tail=.1).split) == 1
+
+
+def test_slowdown_from_running_together_only_counts_against_splits():
+    p = {"a": P(1, max_batch=100), "b": P(.25, max_batch=100)}
+    assert len(plan(p, 100).split) == 2
+    for v in p.values():
+        v.shared = 1.3  # a split now takes about 104, the main device alone still 100
+    assert plan(p, 100).split == {"a": 100}

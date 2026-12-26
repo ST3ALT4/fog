@@ -10,13 +10,26 @@ is only sent after its data is written, so no bucket is read half-written.
 from __future__ import annotations
 
 import contextlib
+import io
 import queue
+import signal
 import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 from .planner import buckets as make_buckets
+
+
+def to_cpu(x):
+    """A copy of nested dicts, lists and tuples with every tensor in host memory."""
+    if hasattr(x, "detach"):
+        return x.detach().cpu()
+    if isinstance(x, dict):
+        return {k: to_cpu(v) for k, v in x.items()}
+    if type(x) in (list, tuple):
+        return type(x)(to_cpu(v) for v in x)
+    return x
 
 
 def serve(device, conn, job, params, grads, inboxes):
@@ -37,7 +50,13 @@ def serve(device, conn, job, params, grads, inboxes):
     model = job["model"].to(dev)
     model.train()
     weights = [p for p in model.parameters() if p.requires_grad]
-    optimizer = job["optimizer"](weights)
+    # How this device runs the model. tune() switches on what makes it faster.
+    use = dict(channels_last=False, bf16=False, tf32=False, compile=False, fused=False)
+
+    def make_optimizer(params):
+        return job["optimizer"](params, fused=True) if use["fused"] else job["optimizer"](params)
+
+    optimizer = make_optimizer(weights)
     dataset, loss_fn = job["dataset"], job["loss_fn"]
     amp = job["amp"] and kind != "cpu"
 
@@ -59,7 +78,7 @@ def serve(device, conn, job, params, grads, inboxes):
     # --- sending (helpers)
     lock, out = threading.Lock(), queue.SimpleQueue()
     sent_all = threading.Event()
-    send = dict(armed=False, attempt=0, main=None, left=[], sent=[], todo=0, error=None)
+    send = dict(armed=False, attempt=0, main=None, left=[], sent=[], todo=0, error=None, stale=False)
 
     def copy_bucket(attempt, b, event):
         lo, hi = ranges[b]
@@ -98,8 +117,11 @@ def serve(device, conn, job, params, grads, inboxes):
             return
         with lock:
             b = owner[i]
-            send["left"][b] -= 1
-            fire = send["left"][b] == 0 and not send["sent"][b]
+            if send["sent"][b]:
+                send["stale"] = True  # what was sent is missing this part
+                return
+            send["left"][b].discard(i)
+            fire = not send["left"][b]
             if fire:
                 send["sent"][b] = True
         if fire:
@@ -112,23 +134,41 @@ def serve(device, conn, job, params, grads, inboxes):
 
     def start_sending(attempt, main, overlap):
         with lock:
-            send.update(attempt=attempt, main=main, left=[len(g) for g in groups],
-                        sent=[False] * len(groups), todo=len(groups), error=None)
+            send.update(attempt=attempt, main=main, left=[set(g) for g in groups],
+                        sent=[False] * len(groups), todo=len(groups), error=None, stale=False)
             sent_all.clear()
         send["armed"] = overlap and threaded
 
+    def send_everything(attempt):
+        """All gradients in one copy, for devices that only send after backward."""
+        try:
+            grads[device.key].copy_(torch.cat([w.grad.detach().float().flatten() for w in weights]))
+            for b in range(len(groups)):
+                inboxes[send["main"]].put((attempt, device.key, b))
+        except Exception as e:
+            send["error"] = e
+        sent_all.set()
+
     def finish_sending():
-        """Send what backward did not trigger, such as unused parameters."""
+        """Send what backward did not trigger, such as unused parameters.
+
+        Returns False if a gradient changed after it was sent. Backward can add
+        to one twice, for example with reentrant checkpointing.
+        """
         send["armed"] = False
         with lock:
             rest = [b for b, s in enumerate(send["sent"]) if not s]
             for b in rest:
                 send["sent"][b] = True
-        for b in rest:
-            bucket_ready(b)
+        if not threaded and len(rest) == len(groups):
+            send_everything(send["attempt"])  # one copy costs less than one per bucket
+        else:
+            for b in rest:
+                bucket_ready(b)
         sent_all.wait()
         if send["error"] is not None:
             raise send["error"]
+        return not send["stale"]
 
     # --- receiving (main device)
     inbox = inboxes[device.key]
@@ -208,8 +248,7 @@ def serve(device, conn, job, params, grads, inboxes):
     def pull():
         with torch.no_grad():
             flat = params.to(dev)
-            for w, v in zip(weights, flat.split([w.numel() for w in weights])):
-                w.copy_(v.view_as(w))
+            torch._foreach_copy_(weights, [v.view_as(w) for w, v in zip(weights, flat.split(sizes))])
 
     # Samples are read in the background while the device computes. Only these
     # threads touch the dataset, so with one loader it need not be thread-safe.
@@ -233,19 +272,41 @@ def serve(device, conn, job, params, grads, inboxes):
             del pending[old]  # left over from steps this device was taken off
         pending[number] = submit(indices)
 
-    def compute(batch, total, scale):
-        """Backward pass of this device's share, weighted by its size."""
+    # Memory layouts only apply to image (4-D) and volume (5-D) weights.
+    dims = {t.dim() for t in model.state_dict().values()} & {4, 5}
+    layout = {(4,): torch.channels_last, (5,): torch.channels_last_3d}.get(tuple(dims))
+    matmul_precision = torch.get_float32_matmul_precision()
+    compiled = None
+
+    def apply_settings(**changes):
+        nonlocal compiled
+        if use["channels_last"] != changes.get("channels_last", use["channels_last"]):
+            model.to(memory_format=layout if changes["channels_last"] else torch.contiguous_format)
+        use.update(changes)
+        torch.set_float32_matmul_precision("high" if use["tf32"] else matmul_precision)
+        if use["compile"] and compiled is None:
+            compiled = torch.compile(model, dynamic=True)  # one compilation covers all batch sizes
+
+    def compute(batch, total, scale, wait=True):
+        """Backward pass of this device's share, weighted by its size.
+
+        Without wait, the loss is returned as a tensor that may still be computing.
+        """
         t = time.perf_counter()
         x, y = batch
         n = len(x)
         x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
-        with torch.autocast(kind, dtype=torch.float16, enabled=amp):
-            out = model(x)
+        if use["channels_last"] and x.dim() in dims:
+            x = x.contiguous(memory_format=layout)
+        with torch.autocast(kind, dtype=torch.bfloat16 if use["bf16"] else torch.float16, enabled=amp):
+            out = (compiled if use["compile"] else model)(x)
         loss = loss_fn(out.float() if amp else out, y)
         (loss * (n / total * scale)).backward()
         for w in weights:
             if w.grad is None:
                 w.grad = torch.zeros_like(w)
+        if not wait and device.slowdown == 1:
+            return loss.detach()
         loss = loss.item()
         sync()
         dt = time.perf_counter() - t
@@ -270,11 +331,29 @@ def serve(device, conn, job, params, grads, inboxes):
             start_sending(attempt, main, overlap)
         elif helpers:
             start_receiving(attempt, list(helpers))
-        loss = compute(batch, total, scale)
+        loss, complete = compute(batch, total, scale), True
         if helper:
-            finish_sending()
+            complete = finish_sending()
             clear()
-        return loss, time.perf_counter() - t
+        return loss, time.perf_counter() - t, complete
+
+    def update(scale):
+        """Apply the gradients. Under mixed precision, not if any is inf or nan."""
+        # The check is needed at every scale, including 1.
+        ok = unscale(scale) if job["amp"] else True
+        if ok:
+            optimizer.step()
+        clear()
+        return ok
+
+    def solo(number, total, scale):
+        """A whole step without helpers. The device is only waited for at the end."""
+        loss = compute(ready(pending.pop(number)), total, scale, wait=False)
+        with torch.no_grad():
+            ok = update(scale)
+        loss = float(loss)
+        sync()
+        return loss, ok
 
     def apply(helpers, scale, export, wait):
         """Main device: add the helpers' gradients, then update.
@@ -298,10 +377,7 @@ def serve(device, conn, job, params, grads, inboxes):
                 flat = recv["incoming"]
                 for w, g in zip(weights, flat.split(sizes)):
                     w.grad += g.view_as(w)
-            ok = unscale(scale) if scale != 1 else True
-        if ok:
-            optimizer.step()
-        clear()
+            ok = update(scale)
         if export:
             write(weights, params)
         sync()
@@ -359,11 +435,102 @@ def serve(device, conn, job, params, grads, inboxes):
             if time.perf_counter() - start > limit:
                 break
 
+    def out_of_memory(e):
+        return isinstance(e, torch.OutOfMemoryError) or (isinstance(e, RuntimeError) and "memory" in str(e).lower())
+
+    def smallest():
+        """The smallest batch the model trains on. BatchNorm, for one, may refuse a single sample."""
+        try:
+            one(1)
+            return 1
+        except Exception as e:
+            if out_of_memory(e):
+                raise RuntimeError("not enough memory for a single sample") from e
+            clear()
+            try:
+                one(2)
+            except Exception:
+                raise e  # one sample was not the problem
+            return 2
+
     def quick(n):
-        """Rough step time, to decide which device to profile first."""
+        """Rough step time and the batch it is for, to decide which device to profile first."""
         with untouched():
+            n = max(n, smallest())
             settle(n, 3)
-            return one(n)
+            return n, one(n)
+
+    def force(settings):
+        """Use these settings without measuring them. For tests and benchmarks, before the first step."""
+        nonlocal optimizer
+        apply_settings(**settings)
+        optimizer = make_optimizer(weights)
+
+    def optimizer_time():
+        """Seconds for an update, measured on copies of the weights."""
+        copies = [w.detach().clone().requires_grad_() for w in weights]
+        trial = make_optimizer(copies)
+
+        def opt():
+            for c in copies:
+                c.grad = torch.zeros_like(c)
+            trial.step()
+
+        opt()
+        return median_time(opt, 5)
+
+    def tune(n, seconds):
+        """Keep the ways of running the model that make this device faster.
+
+        Each one is raced against the best so far on n samples, in turns because
+        clocks drift. One that fails on this device or model is left out.
+        Returns the settings kept and the speedup from those that change the
+        forward and backward passes.
+        """
+        nonlocal optimizer
+        options = [k for k, possible in (("channels_last", layout), ("bf16", job["precision"] and amp),
+                                         ("tf32", job["precision"] and kind == "cuda"), ("compile", True)) if possible]
+        gain = 1.0
+        with untouched():
+            while True:
+                try:
+                    settle(n, seconds)
+                    break
+                except Exception as e:
+                    clear()
+                    if not out_of_memory(e) or n < 4:
+                        raise
+                    n //= 2
+            for name in options:
+                took = {False: [], True: []}
+                try:
+                    apply_settings(**{name: True})
+                    one(n)  # compiles
+                    settle(n, seconds)
+                    start = time.perf_counter()
+                    while len(took[True]) < 3 or (len(took[True]) < 9 and time.perf_counter() - start < seconds):
+                        for on in (False, True) if len(took[True]) % 2 else (True, False):
+                            apply_settings(**{name: on})
+                            one(n)
+                            took[on].append(one(n))
+                    faster = sorted(took[False])[len(took[False]) // 2] / sorted(took[True])[len(took[True]) // 2]
+                except Exception:
+                    clear()
+                    faster = 0.0
+                apply_settings(**{name: faster > 1.02})
+                if use[name]:
+                    gain *= faster
+        # The optimizer has not run yet, so it can still be replaced. An
+        # explicit choice by the user is kept.
+        if not {"fused", "foreach"} & set(getattr(job["optimizer"], "keywords", None) or ()):
+            plain = optimizer_time()
+            try:
+                use["fused"] = True
+                use["fused"] = optimizer_time() < .98 * plain
+            except Exception:  # not every optimizer or device has it
+                use["fused"] = False
+            optimizer = make_optimizer(weights)
+        return [k for k, on in use.items() if on], gain
 
     def profile(batch, budget, deadline):
         """Measure step time across batch sizes, several times over.
@@ -375,7 +542,7 @@ def serve(device, conn, job, params, grads, inboxes):
         # The throwaway optimizer stays alive below, so the memory limit found
         # there already includes optimizer state.
         copies = [w.detach().clone().requires_grad_() for w in weights]
-        trial = job["optimizer"](copies)
+        trial = make_optimizer(copies)
 
         def opt():
             for c in copies:
@@ -385,13 +552,14 @@ def serve(device, conn, job, params, grads, inboxes):
         with untouched():
             opt()
             opt_t = median_time(opt)
+            least = smallest()
             samples, largest, start = {}, limit, time.perf_counter()
-            for n in sorted({1, *(max(1, int(limit * k / 16)) for k in (.5, 1, 1.5, 2, 3, 4, 6, 8, 12, 16))}):
+            for n in sorted({least, *(max(least, int(limit * k / 16)) for k in (.5, 1, 1.5, 2, 3, 4, 6, 8, 12, 16))}):
                 try:
                     settle(n, budget / 8)
                     samples[n] = [one(n)]
                 except RuntimeError as e:
-                    if not isinstance(e, torch.OutOfMemoryError) and "memory" not in str(e).lower():
+                    if not out_of_memory(e):
                         raise
                     clear()
                     largest = max(samples, default=0)
@@ -413,8 +581,8 @@ def serve(device, conn, job, params, grads, inboxes):
             grads_like = [torch.zeros_like(w) for w in weights]
             push = median_time(lambda: write(grads_like, scratch), 5)
             pull_t = median_time(lambda: scratch.to(dev), 5)
-        return dict(points=sorted(med.items()), max_batch=largest, push=push, pull=pull_t,
-                    opt=opt_t, noise=spread[int(len(spread) * .9)])
+        return dict(points=sorted(med.items()), max_batch=largest, min_batch=least, push=push, pull=pull_t,
+                    overlap=job["overlap"] and threaded and not use["compile"], opt=opt_t, noise=spread[int(len(spread) * .9)])
 
     def loop(n, start, seconds):
         """Median step time over a period shared with the other devices."""
@@ -430,8 +598,29 @@ def serve(device, conn, job, params, grads, inboxes):
     def state():
         return {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
 
-    commands = dict(clear=abort, quick=quick, profile=profile, loop=loop, step=step, apply=apply, state=state,
-                    export=lambda: write(weights, params))
+    def save():
+        """Model and optimizer state, as bytes: numpy lacks some of the types."""
+        out = io.BytesIO()
+        torch.save(to_cpu(dict(model=model.state_dict(), optimizer=optimizer.state_dict())), out)
+        return out.getvalue()
+
+    def restore(data):
+        """The opposite of save. Helpers get no optimizer state."""
+        saved = torch.load(io.BytesIO(data), map_location="cpu", weights_only=False)
+        model.load_state_dict(saved["model"])
+        if "optimizer" not in saved:
+            return
+        for group in saved["optimizer"]["param_groups"]:
+            if use["fused"] or "fused" in group:
+                group["fused"] = use["fused"] or optimizer.param_groups[0].get("fused")
+        optimizer.load_state_dict(saved["optimizer"])
+        for w in weights:  # the memory layout may differ from the one saved
+            for k, v in optimizer.state.get(w, {}).items():
+                if torch.is_tensor(v) and v.shape == w.shape and v.dim() in dims:
+                    optimizer.state[w][k] = torch.empty_like(w, dtype=v.dtype).copy_(v)
+
+    commands = dict(clear=abort, quick=quick, tune=tune, use=force, profile=profile, loop=loop, step=step, solo=solo,
+                    apply=apply, state=state, save=save, restore=restore, export=lambda: write(weights, params))
     conn.send(("ok", None))
     while True:
         try:
@@ -451,6 +640,8 @@ def serve(device, conn, job, params, grads, inboxes):
 
 
 def main(device, conn, *args):
+    # Ctrl+C reaches every process in the terminal. The trainer decides what to do.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         serve(device, conn, *args)
     except Exception as e:  # failed before it was ready

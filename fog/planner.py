@@ -14,11 +14,14 @@ class Profile:
     """
     points: list[tuple[int, float]]
     max_batch: int
+    min_batch: int = 1  # some layers, such as BatchNorm, cannot train on one sample
     push: float = 0.0   # copy a full gradient (or all parameters) to host memory
     pull: float = 0.0   # copy the same amount back
     opt: float = 0.0    # optimizer step
     noise: float = 0.0  # typical spread between repeats, as a fraction
-    scale: float = 1.0  # correction for running next to the other devices
+    scale: float = 1.0   # correction for drift, such as clocks changing, measured alone
+    shared: float = 1.0  # extra slowdown while other devices run too
+    overlap: bool = True  # can it send gradients while backward is still running?
 
     def __post_init__(self):
         top, pts = 0.0, []
@@ -40,8 +43,9 @@ class Profile:
         (a, ta), (b, tb) = pts[i - 1], pts[i]
         return ta + (tb - ta) * (n - a) / (b - a)
 
-    def time(self, n: int) -> float:
-        return self.scale * self.alone(n)
+    def time(self, n: int, together: bool = False) -> float:
+        """Expected step time now, on its own or next to other devices."""
+        return self.scale * (self.shared if together else 1.0) * self.alone(n)
 
 
 @dataclass
@@ -68,16 +72,21 @@ def buckets(sizes: list[int], cap: int) -> list[list[int]]:
     return out
 
 
-def _capacity(p: Profile, budget: float) -> int:
-    """Most samples p can process within budget seconds."""
+def _capacity(p: Profile, budget: float, together: bool) -> int:
+    """Most samples p can process within budget seconds, or 0 if it cannot do its smallest batch."""
     lo, hi = 0, p.max_batch
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if p.time(mid) <= budget:
+        if p.time(mid, together) <= budget:
             lo = mid
         else:
             hi = mid - 1
-    return lo
+    return lo if lo >= p.min_batch else 0
+
+
+def copy_time(p: Profile, tail: float) -> float:
+    """What copying adds to a helper's step: new parameters in, gradients out."""
+    return p.pull + (tail if p.overlap else 1.0) * p.push
 
 
 def split_batch(profiles: dict[str, Profile], main: str, helpers: tuple[str, ...], batch: int,
@@ -89,15 +98,19 @@ def split_batch(profiles: dict[str, Profile], main: str, helpers: tuple[str, ...
     """
     m = profiles[main]
     names = (main, *helpers)
-    if sum(profiles[n].max_batch for n in names) < batch or batch < len(names):
+    if sum(profiles[n].max_batch for n in names) < batch or batch < sum(profiles[n].min_batch for n in names):
         return None
-    copies = {n: 0.0 if n == main else profiles[n].pull + tail * profiles[n].push for n in names}
-    serial = m.opt + (tail * m.pull + m.push if helpers else 0.0)
+    copies = {n: 0.0 if n == main else copy_time(profiles[n], tail) for n in names}
+    # The main device can only take in gradients as early as the helpers send them.
+    late = tail if all(profiles[n].overlap for n in helpers) else 1.0
+    serial = m.opt + (late * m.pull + m.push if helpers else 0.0)
+
+    together = bool(helpers)
 
     def shares(deadline):
-        return {n: _capacity(profiles[n], deadline - copies[n]) for n in names}
+        return {n: _capacity(profiles[n], deadline - copies[n], together) for n in names}
 
-    lo, hi = 0.0, max(copies[n] + profiles[n].time(batch) for n in names) * (1 + 1e-9)
+    lo, hi = 0.0, max(copies[n] + profiles[n].time(batch, together) for n in names) * (1 + 1e-9)
     for _ in range(40):
         mid = (lo + hi) / 2
         if sum(shares(mid).values()) >= batch:
@@ -107,10 +120,10 @@ def split_batch(profiles: dict[str, Profile], main: str, helpers: tuple[str, ...
     split = shares(hi)
     # Hand back any rounding excess, slowest device per sample first.
     for n in sorted(names, key=lambda n: -profiles[n].time(batch)):
-        split[n] -= min(split[n], max(0, sum(split.values()) - batch))
-    if min(split.values()) < 1:
+        split[n] -= min(max(0, split[n] - profiles[n].min_batch), max(0, sum(split.values()) - batch))
+    if min(split.values()) < 1 or sum(split.values()) != batch:
         return None  # some device has nothing to do; a smaller set covers this
-    compute = max(copies[n] + profiles[n].time(split[n]) for n in names)
+    compute = max(copies[n] + profiles[n].time(split[n], together) for n in names)
     return Plan(main, split, compute + serial)
 
 
